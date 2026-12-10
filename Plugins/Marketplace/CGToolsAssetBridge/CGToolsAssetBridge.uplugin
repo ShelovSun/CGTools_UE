@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 7,
-  "VersionName": "1.3.3",
+  "Version": 9,
+  "VersionName": "1.3.5",
   "FriendlyName": "CGTools Asset Bridge",
   "Description": "Native UE 5.7 bridge for external thumbnails, dependency migration and viewport placement.",
   "Category": "CGTools",

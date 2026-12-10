@@ -103,6 +103,7 @@ class SceneModelVariantTests(unittest.TestCase):
         for name, color in (('zhi', 'blue'), ('TXing', 'green'), ('ShiZi', 'red')):
             self.pair(name, color)
         preview = self.preview()
+        preview.layout().activate()
         loaded = []
         with mock.patch.object(preview, 'loadFbx', side_effect=lambda fbx, icon: loaded.append((fbx, icon))):
             preview.setPreviewPixmap(str(self.icon))
@@ -120,7 +121,7 @@ class SceneModelVariantTests(unittest.TestCase):
             buttons[0].click()
             self.assertEqual(Path(loaded[-1][0]).stem, 'TXing')
             self.assertEqual(buttons[0].toolTip(), 'TXing')
-            self.assertIn('Name： TXing\n', preview.title_label.text())
+            self.assertEqual(preview.title_label.text(), 'TXing （传送带）')
             self.assertFalse(preview._load_timer.isActive())
 
     def test_single_scene_model_loads_real_file_without_switch_controls(self):

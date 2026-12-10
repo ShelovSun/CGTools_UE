@@ -341,8 +341,9 @@ def create_outliner_contextMenu():
 #             unreal.log_warning("迁移失败或没有资产被迁移。")
 
 
-# The thumbnail commandlet reads assets without an editor Main menu.
-if not os.environ.get("CGTOOLS_VFX_THUMBNAIL_JOB"):
+# Read-only worker commandlets run without an editor Main menu.
+if not (os.environ.get("CGTOOLS_VFX_THUMBNAIL_JOB")
+        or os.environ.get("CGTOOLS_BLUEPRINT_DEPENDENCY_JOB")):
     create_menu()
     create_asset_contextMenu()
     create_sequence_contextMenu()

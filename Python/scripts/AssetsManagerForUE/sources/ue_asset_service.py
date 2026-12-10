@@ -1269,7 +1269,7 @@ def resolve_placeable_object_path(plan):
     return ranked[0][-1] if ranked else ""
 
 
-def refresh_asset_registry(plan, require_placeable=True):
+def refresh_asset_registry(plan, require_placeable=True, resolve_main=True):
     """在 UE 主线程刷新新复制的包并解析主资产，返回更新后的计划。"""
     if unreal is None:
         raise RuntimeError("当前不在 Unreal Editor 中")
@@ -1311,7 +1311,10 @@ def refresh_asset_registry(plan, require_placeable=True):
         return plan
     plan.pop("missing_packages", None)
 
-    plan["main_object_path"] = resolve_placeable_object_path(plan)
+    # Whole blueprint categories already retain each card's object path. Avoid
+    # loading a large character hierarchy merely to pick a representative Actor.
+    if resolve_main:
+        plan["main_object_path"] = resolve_placeable_object_path(plan)
     overwritten_count = len(plan.get("overwritten_files") or [])
     kept_count = len(plan.get("kept_existing_files") or [])
     policy_suffix = ""
@@ -1440,7 +1443,7 @@ def place_asset_at_cursor(object_path, screen_position=None):
     return success, error
 
 
-def sync_to_content_browser(object_path):
+def sync_to_content_browser(object_path, load_asset=True):
     """Focus the asset's folder, then select the asset in Content Browser."""
     object_path = _normalize_object_path(object_path)
     if unreal is None or not object_path:
@@ -1451,8 +1454,13 @@ def sync_to_content_browser(object_path):
         # Let the UI retry after the next Slate tick instead of reporting success.
         if registry.is_loading_assets():
             return False
-        asset = unreal.EditorAssetLibrary.load_asset(object_path)
-        if asset is None:
+        if load_asset:
+            asset = unreal.EditorAssetLibrary.load_asset(object_path)
+            if asset is None:
+                return False
+        elif not unreal.EditorAssetLibrary.does_asset_exist(object_path):
+            # SyncBrowserToObjects accepts paths and uses FAssetData. Blueprint
+            # locating can therefore avoid loading/compiling an incomplete BP.
             return False
         utility = getattr(unreal, "EditorUtilityLibrary", None)
         sync_folders = getattr(utility, "sync_browser_to_folders", None)
@@ -1686,6 +1694,18 @@ class AssetLoadCheck(QtCore.QObject):
             self._task = None
 
 
+def source_file_signature(path):
+    value = os.stat(path)
+    return [value.st_size, value.st_mtime_ns]
+
+
+def _validate_source_signatures(entries):
+    for entry in entries:
+        expected = entry.get("source_signature")
+        if expected is not None and source_file_signature(entry["source"]) != expected:
+            raise RuntimeError(u"源文件在依赖解析后发生变化，请重新加载：{0}".format(entry["relative"]))
+
+
 class AssetCopyWorker(QtCore.QObject):
     progress = QtCore.Signal(int, str)
     finished = QtCore.Signal(object)
@@ -1716,6 +1736,10 @@ class AssetCopyWorker(QtCore.QObject):
             files = self._plan.get("files") or []
             if not files:
                 raise RuntimeError(u"没有可加载的 UE 发布文件")
+            _validate_source_signatures(files)
+            if (set(self._plan.get("missing_dependencies") or [])
+                    - set(self._plan.get("ignored_missing_dependencies") or [])):
+                raise RuntimeError(u"存在未解决的依赖，已停止加载")
             skipped_missing = {
                 _forward(value).lower()
                 for value in (self._plan.get("skipped_missing_files") or [])
@@ -1792,6 +1816,7 @@ class AssetCopyWorker(QtCore.QObject):
                 shutil.copystat(source, temp_path)
                 staged_files.append((temp_path, target, entry))
 
+            _validate_source_signatures(files)
             # 两阶段提交：全部字节复制成功后才暴露给 UE；sidecar 在主包之前提交。
             staged_files.sort(key=lambda row: (
                 row[2]["extension"] in PRIMARY_EXTENSIONS,

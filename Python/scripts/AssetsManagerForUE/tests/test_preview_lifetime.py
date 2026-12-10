@@ -86,6 +86,75 @@ class PreviewLifetimeTests(unittest.TestCase):
         self.assertFalse(isValid(context))
         gc.collect()
 
+    def test_unchanged_preview_texture_is_reused_and_replaced_when_file_changes(self):
+        _, preview = self.build()
+        view = preview._gl_view
+        md, fixture = self.mesh()
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / 'diffuse.bmp')
+            md.submeshes[0].texture = path
+            self.assertTrue(fixture['synthetic'].save(path))
+            images = preview_module._load_images(md.submeshes)
+            view.showResult(md, None, images)
+            view.grabFramebuffer()
+            texture = view._textures[path]
+            reused = preview_module._load_images(md.submeshes, previous=images)
+            self.assertIs(reused[path], images[path])
+            view.showResult(md, None, reused)
+            view.grabFramebuffer()
+            self.assertIs(view._textures[path], texture)
+
+            self.assertTrue(fixture['synthetic'].scaled(16, 16).save(path))
+            changed = preview_module._load_images(md.submeshes, previous=reused)
+            self.assertEqual(changed[path].width(), 16)
+            view.showResult(md, None, changed)
+            view.grabFramebuffer()
+            self.assertIsNot(view._textures[path], texture)
+
+    def test_timeline_steps_pause_and_restore_the_current_pose(self):
+        _, preview = self.build()
+        view = preview._gl_view
+        md, images = self.mesh()
+        # Build the same three vertices with one bone and three translated poses.
+        static = array.array('f')
+        static.frombytes(md.interleaved)
+        skin = array.array('f')
+        for offset in range(0, len(static), 8):
+            skin.extend(static[offset:offset + 8])
+            skin.extend((0, 0, 0, 0, 1, 0, 0, 0))
+        poses = [array.array('f', [1,0,0,x, 0,1,0,0, 0,0,1,0]).tobytes()
+                 for x in (0, 1, 2)]
+        anim = types.SimpleNamespace(interleaved=skin.tobytes(), submeshes=md.submeshes,
+                                     palettes=poses, frame_count=3, bone_count=1, fps=30,
+                                     bbox_min=md.bbox_min, bbox_max=md.bbox_max)
+        view.showResult(md, anim, images)
+        slider = preview._frame_slider
+        play, prev, nxt = preview._playback_bar.findChildren(QtWidgets.QToolButton)
+        self.assertTrue(preview._playback_bar.isVisible())
+        self.assertEqual(preview._frame_counter.text(), '1 / 3')
+        self.assertEqual(slider.toolTip(), '')
+        self.assertTrue(view._anim_timer.isActive())
+        nxt.click()
+        self.assertEqual((view._cur_frame, slider.value()), (1, 1))
+        self.assertEqual(preview._frame_counter.text(), '2 / 3')
+        self.assertFalse(view._anim_timer.isActive())
+        view.showResult(md, anim, images)
+        self.assertEqual(slider.value(), 1)
+        self.assertFalse(view._anim_timer.isActive())
+        slider.setValue(2)
+        nxt.click()
+        self.assertEqual(view._cur_frame, 2)
+        self.assertEqual(preview._frame_counter.text(), '3 / 3')
+        prev.click()
+        play.click()
+        self.assertTrue(view._anim_timer.isActive())
+        view._advanceFrame()
+        view._advanceFrame()
+        self.assertEqual((view._cur_frame, slider.value()), (0, 0))
+        self.assertEqual(preview._frame_counter.text(), '1 / 3')
+        view.showResult(md, None, images)
+        self.assertTrue(preview._playback_bar.isHidden())
+
     def test_late_results_and_requests_cannot_restart_a_closed_deleted_preview(self):
         host, preview = self.build()
         md, images, _textures = self.upload(preview)

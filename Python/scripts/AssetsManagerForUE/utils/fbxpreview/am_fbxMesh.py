@@ -1323,7 +1323,23 @@ def _action_trs(action, name, t):
     return tt, rr, ss
 
 
-def combine(skin, action):
+def _animated_axes(action, name):
+    """Resolve defaults once and sample only axes with changing keys."""
+    values = _action_trs(action, name, action.t0)
+    varying = []
+    for channel, components in zip(("T", "R", "S"), values):
+        node = action.curve_nodes.get(action.name_channels[name].get(channel), {})
+        for axis, key in enumerate(("X", "Y", "Z")):
+            curve = action.curves.get(node.get(key))
+            if curve is None:
+                continue
+            times, keys = curve
+            if len(times) > 1 and keys.count(keys[0]) != len(keys):
+                varying.append((components, axis, times, keys))
+    return values, varying
+
+
+def combine(skin, action, cancelled=None):
     """把动作骨骼动画套用到绑定蒙皮上,逐采样帧烘焙骨骼调色板(每骨 12 float = 3 行)。
     动画世界 = rig 关节层级 + 动作 Lcl T/R/S(按规范化名匹配),未匹配关节用 rig 静止局部。"""
     J = len(skin.joint_parent)
@@ -1337,33 +1353,52 @@ def combine(skin, action):
     name_ch = action.name_channels
     # 动画骨骼优先使用动作文件中的 _bone_components(PreRotation/RotationOrder 等),
     # 以适配 UE/Maya 跨工具导出时骨骼固定分量可能不同的情况。
-    action_comps = {}
-    for nm in name_ch:
-        act_node = action.name_node.get(nm)
-        if act_node:
-            action_comps[nm] = _bone_components(act_node)
+    # Only palette joints and their ancestors affect skinned vertices.
+    needed = set(skin.bone_joint)
+    for j in reversed(skin.joint_order):
+        if j in needed and skin.joint_parent[j] >= 0:
+            needed.add(skin.joint_parent[j])
+    order = [j for j in skin.joint_order if j in needed]
+    local = list(skin.joint_rest_local)
+    animated = {}
+    for j in order:
+        name = skin.joint_name[j]
+        if name in name_ch:
+            node = action.name_node.get(name)
+            comp = _bone_components(node) if node else skin.joint_comp[j]
+            values, varying = _animated_axes(action, name)
+            local[j] = _full_local(comp, *values)
+            if varying:
+                animated[j] = (comp, values, varying)
 
     palettes = []
     action_axis = action.axis_system.matrix if action.axis_system else _identity()
+    world = [None] * J
+    dirty = [False] * J
+    pal = array.array('f', [0.0]) * (bc * 12)
     for f in range(n_frames):
+        if cancelled is not None and cancelled.is_set():
+            return None
         t = action.t0 + (action.t1 - action.t0) * (f / float(n_frames - 1))
-        world = [None] * J
-        for j in skin.joint_order:
-            nm = skin.joint_name[j]
-            if nm in name_ch:
-                tt, rr, ss = _action_trs(action, nm, t)
-                comp = action_comps.get(nm, skin.joint_comp[j])
-                loc = _full_local(comp, tt, rr, ss)
-            else:
-                loc = skin.joint_rest_local[j]
+        for j in order:
+            changed = False
+            if f and j in animated:
+                comp, values, varying = animated[j]
+                for components, axis, times, keys in varying:
+                    value = _sample_value(times, keys, t)
+                    if value != components[axis]:
+                        components[axis] = value
+                        changed = True
+                if changed:
+                    local[j] = _full_local(comp, *values)
             p = skin.joint_parent[j]
-            # FBX 轴系是场景根级变换：只在层级根部应用一次，子节点自然继承。
-            world[j] = (_matmul(action_axis, loc) if p < 0
-                        else _matmul(world[p], loc))
-        pal = array.array('f')
-        for bp in range(bc):
-            m = _matmul(world[skin.bone_joint[bp]], skin.bone_invbind[bp])
-            pal.extend(m[0:12])   # 3 行(每行 4):列向量约定行主序,着色器用 dot 应用
+            dirty[j] = f == 0 or changed or (p >= 0 and dirty[p])
+            if dirty[j]:
+                world[j] = _matmul(action_axis if p < 0 else world[p], local[j])
+        for bp, j in enumerate(skin.bone_joint):
+            if dirty[j]:
+                m = _matmul(world[j], skin.bone_invbind[bp])
+                struct.pack_into("=12f", pal, bp * 48, *m[:12])
         palettes.append(pal.tobytes())
     _dbg("combine: frames=%d bones=%d fps=%.3f verts=%d"
          % (n_frames, bc, play_fps, len(skin.interleaved) // (_AFPV * 4)))

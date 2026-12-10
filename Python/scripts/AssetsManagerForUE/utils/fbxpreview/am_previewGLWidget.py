@@ -168,6 +168,8 @@ class GLView(QOpenGLWidget):
     initFailed = QtCore.Signal()
     contextMenuRequested = QtCore.Signal(QtCore.QPoint)
     contextReady = QtCore.Signal()
+    playbackChanged = QtCore.Signal()
+    frameChanged = QtCore.Signal(int)
 
     def __init__(self, parent=None):
         super(GLView, self).__init__(parent)
@@ -220,7 +222,6 @@ class GLView(QOpenGLWidget):
         self._is_animated = False
         self._pending_skin_bytes = None
         self._pending_palettes = None
-        self._pending_frame_count = 0
         self._pending_bone_count = 0
         self._palettes = None
         self._frame_count = 0
@@ -238,6 +239,7 @@ class GLView(QOpenGLWidget):
         self._count = 0
         self._submeshes = []
         self._textures = {}  # texture_path -> QOpenGLTexture
+        self._texture_keys = {}
 
         # 轨道相机
         self._az = 35.0
@@ -256,8 +258,7 @@ class GLView(QOpenGLWidget):
     def setMesh(self, interleaved_bytes, submeshes, images, bbox_min, bbox_max):
         if self._disposed:
             return
-        self._anim_timer.stop()
-        self._is_animated = False
+        self._resetPlayback()
         self._pending_skin_bytes = None
         self._pending_palettes = None
         self._pending_bytes = interleaved_bytes
@@ -273,30 +274,32 @@ class GLView(QOpenGLWidget):
         """设置带动画的蒙皮网格,自动循环播放(frame_count>1 时启动定时器)。"""
         if self._disposed:
             return
+        same_clip = self._is_animated and self._pending_palettes is palettes
         self._is_animated = True
         self._pending_skin_bytes = skin_bytes
         self._pending_submeshes = submeshes or []
         self._pending_images = images or {}
         self._pending_palettes = palettes or []
-        self._pending_frame_count = frame_count
+        self._frame_count = frame_count
         self._pending_bone_count = bone_count
         self._fps = fps if fps and fps > 0 else 30.0
-        self._cur_frame = 0
         # 静态缓冲不再使用
         self._pending_bytes = None
         self._dirty = True
         self._fitTo(bbox_min, bbox_max)
         interval = int(round(1000.0 / max(1.0, min(120.0, self._fps))))
-        self._anim_timer.stop()
-        if frame_count and frame_count > 1:
-            self._anim_timer.start(max(1, interval))
+        if not same_clip:
+            self._cur_frame = 0
+            self._anim_timer.stop()
+            if frame_count > 1:
+                self._anim_timer.start(max(1, interval))
+        self.playbackChanged.emit()
         self.update()
 
     def clearMesh(self):
         if self._disposed:
             return
-        self._anim_timer.stop()
-        self._is_animated = False
+        self._resetPlayback()
         self._pending_result = None
         self._pending_bytes = None
         self._pending_count = 0
@@ -342,6 +345,31 @@ class GLView(QOpenGLWidget):
         if not self._is_animated or self._frame_count <= 1:
             return
         self._cur_frame = (self._cur_frame + 1) % self._frame_count
+        self.frameChanged.emit(self._cur_frame)
+        self.update()
+
+    def _resetPlayback(self):
+        self._anim_timer.stop()
+        self._is_animated = False
+        self._frame_count = 0
+        self._cur_frame = 0
+        self.playbackChanged.emit()
+
+    def setPlaying(self, playing):
+        if self._disposed or self._frame_count <= 1 or playing == self._anim_timer.isActive():
+            return
+        if playing:
+            self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
+        self.playbackChanged.emit()
+
+    def seekFrame(self, frame):
+        if self._disposed or not self._is_animated:
+            return
+        self.setPlaying(False)
+        self._cur_frame = max(0, min(frame, self._frame_count - 1))
+        self.frameChanged.emit(self._cur_frame)
         self.update()
 
     def _fitTo(self, bbox_min, bbox_max):
@@ -581,6 +609,7 @@ class GLView(QOpenGLWidget):
             if _qtObjectValid(texture):
                 _deleteQtObject(texture)
         self._textures.clear()
+        self._texture_keys.clear()
         for name in ('_vbo', '_skin_vbo', '_grid_vbo',
                      '_program', '_skin_program', '_grid_program'):
             resource = getattr(self, name)
@@ -641,6 +670,9 @@ class GLView(QOpenGLWidget):
         self._palettes = None
         self._frame_count = 0
         self._bone_count = 0
+
+        if not self._disposed and _qtObjectValid(self):
+            self.playbackChanged.emit()
 
     def shutdown(self):
         """Terminal cleanup, called while the window and its GL surface still exist."""
@@ -828,13 +860,17 @@ class GLView(QOpenGLWidget):
     def _uploadPending(self):
         self._dirty = False
 
-        # 销毁旧纹理(此处 GL 上下文为当前)
-        for t in self._textures.values():
+        # A new action on the same rig can keep its existing GPU textures.
+        for path in list(self._textures):
+            image = self._pending_images.get(path)
+            if image is not None and self._texture_keys.get(path) == image.cacheKey():
+                continue
+            texture = self._textures.pop(path)
+            self._texture_keys.pop(path, None)
             try:
-                t.destroy()
+                texture.destroy()
             except Exception:
                 pass
-        self._textures = {}
 
         if self._is_animated:
             self._uploadSkinPending()
@@ -864,6 +900,7 @@ class GLView(QOpenGLWidget):
                     tex.setMagnificationFilter(QtOpenGL.QOpenGLTexture.Linear)
                     tex.setWrapMode(QtOpenGL.QOpenGLTexture.Repeat)
                     self._textures[tp] = tex
+                    self._texture_keys[tp] = self._pending_images[tp].cacheKey()
                 except Exception:
                     pass
         self._pending_images = {}
@@ -902,7 +939,6 @@ class GLView(QOpenGLWidget):
         self._submeshes = self._pending_submeshes
         self._count = sum(s.count for s in self._submeshes) if self._submeshes else 0
         self._palettes = self._pending_palettes
-        self._frame_count = self._pending_frame_count
         self._bone_count = self._pending_bone_count
         if self._frame_count > 0:
             self._cur_frame = self._cur_frame % self._frame_count
@@ -1001,17 +1037,34 @@ class _ParseSignals(QtCore.QObject):
     failed = QtCore.Signal(str)
 
 
-def _load_images(submeshes, cancelled=None):
+class _TextureImages(dict):
+    def __init__(self):
+        super(_TextureImages, self).__init__()
+        self.file_stamps = {}
+
+
+def _load_images(submeshes, cancelled=None, previous=None):
     """worker 线程加载贴图(QImage 非 GUI 对象可在子线程加载;竖直翻转以匹配 GL)。"""
-    images = {}
+    images = _TextureImages()
     for sm in submeshes:
         if cancelled is not None and cancelled.is_set():
             break
         tp = sm.texture
         if tp and tp not in images:
+            try:
+                stat = os.stat(tp)
+                stamp = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                stamp = None
+            if (stamp is not None and isinstance(previous, _TextureImages)
+                    and previous.file_stamps.get(tp) == stamp):
+                images[tp] = previous[tp]
+                images.file_stamps[tp] = stamp
+                continue
             img = QtGui.QImage(tp)
             if not img.isNull():
                 images[tp] = img.mirrored(False, True)
+                images.file_stamps[tp] = stamp
     return images
 
 
@@ -1049,13 +1102,15 @@ class _CombineSignals(QtCore.QObject):
 
 class _CombineTask(QtCore.QRunnable):
     """动作预览:绑定文件蒙皮(可缓存) + 动作骨骼动画 -> 合成 AnimData。"""
-    def __init__(self, rig_path, action_path, signals, skin_cache, skin_lock, cancelled=None):
+    def __init__(self, rig_path, action_path, signals, skin_cache, skin_lock, cancelled=None,
+                 previous_images=None):
         super(_CombineTask, self).__init__()
         self._rig = rig_path
         self._action = action_path
         self._signals = signals
         self._skin_cache = skin_cache
         self._skin_lock = skin_lock
+        self._previous_images = previous_images
         self._cancelled = cancelled if cancelled is not None else threading.Event()
 
     def run(self):
@@ -1088,50 +1143,51 @@ class _CombineTask(QtCore.QRunnable):
                 self._signals.failed.emit(self._rig, self._action)
                 return
 
-            rig_axis = getattr(skin, "axis_system", None)
-            action_axis = getattr(action, "axis_system", None)
-            print("[PreviewGL] FBX axes: rig=(%s) action=(%s)" % (
-                rig_axis.describe() if rig_axis else "unknown",
-                action_axis.describe() if action_axis else "unknown"))
+            if fbxMesh._DEBUG:
+                rig_axis = getattr(skin, "axis_system", None)
+                action_axis = getattr(action, "axis_system", None)
+                print("[PreviewGL] FBX axes: rig=(%s) action=(%s)" % (
+                    rig_axis.describe() if rig_axis else "unknown",
+                    action_axis.describe() if action_axis else "unknown"))
 
-            # ---- 诊断：比较绑定和动作的骨骼结构 ----
-            rig_bones = set(skin.joint_name)
-            act_bones = set(action.name_channels.keys())
-            matched = rig_bones & act_bones
-            unmatched_rig = rig_bones - act_bones
-            unmatched_act = act_bones - rig_bones
-            print("[PreviewGL] bone matching: rig=%d action=%d matched=%d"
-                  % (len(rig_bones), len(act_bones), len(matched)))
-            if unmatched_rig:
-                print("[PreviewGL] unmatched rig bones: %s" % (list(sorted(unmatched_rig))[:20],))
-            if unmatched_act:
-                print("[PreviewGL] unmatched action bones: %s" % (list(sorted(unmatched_act))[:20],))
+                # ---- 诊断：比较绑定和动作的骨骼结构 ----
+                rig_bones = set(skin.joint_name)
+                act_bones = set(action.name_channels.keys())
+                matched = rig_bones & act_bones
+                unmatched_rig = rig_bones - act_bones
+                unmatched_act = act_bones - rig_bones
+                print("[PreviewGL] bone matching: rig=%d action=%d matched=%d"
+                      % (len(rig_bones), len(act_bones), len(matched)))
+                if unmatched_rig:
+                    print("[PreviewGL] unmatched rig bones: %s" % (list(sorted(unmatched_rig))[:20],))
+                if unmatched_act:
+                    print("[PreviewGL] unmatched action bones: %s" % (list(sorted(unmatched_act))[:20],))
 
-            diff_bones = []
-            for nm in sorted(matched):
-                j = skin.joint_name.index(nm)
-                rig_comp = skin.joint_comp[j]
-                act_node = action.name_node.get(nm)
-                if act_node:
-                    act_comp = fbxMesh._bone_components(act_node)
-                    rig_pre = rig_comp.get("pre")
-                    act_pre = act_comp.get("pre")
-                    rig_order = rig_comp.get("order", 0)
-                    act_order = act_comp.get("order", 0)
-                    if rig_pre != act_pre or rig_order != act_order:
-                        diff_bones.append((nm, rig_pre, act_pre, rig_order, act_order))
-            if diff_bones:
-                print("[PreviewGL] bone component diffs (name, rig_pre, act_pre, rig_order, act_order):")
-                for db in diff_bones[:30]:
-                    print("  %s" % (db,))
-            # ---- 诊断结束 ----
+                diff_bones = []
+                for nm in sorted(matched):
+                    j = skin.joint_name.index(nm)
+                    rig_comp = skin.joint_comp[j]
+                    act_node = action.name_node.get(nm)
+                    if act_node:
+                        act_comp = fbxMesh._bone_components(act_node)
+                        rig_pre = rig_comp.get("pre")
+                        act_pre = act_comp.get("pre")
+                        rig_order = rig_comp.get("order", 0)
+                        act_order = act_comp.get("order", 0)
+                        if rig_pre != act_pre or rig_order != act_order:
+                            diff_bones.append((nm, rig_pre, act_pre, rig_order, act_order))
+                if diff_bones:
+                    print("[PreviewGL] bone component diffs (name, rig_pre, act_pre, rig_order, act_order):")
+                    for db in diff_bones[:30]:
+                        print("  %s" % (db,))
+                # ---- 诊断结束 ----
 
-            anim = fbxMesh.combine(skin, action)
+            anim = fbxMesh.combine(skin, action, self._cancelled)
             if self._cancelled.is_set():
                 return
             print("[PreviewGL] combine -> frames=%d bones=%d"
                   % (anim.frame_count, anim.bone_count))
-            images = _load_images(anim.submeshes, self._cancelled)
+            images = _load_images(anim.submeshes, self._cancelled, self._previous_images)
             if not self._cancelled.is_set():
                 self._signals.done.emit(self._rig, self._action, anim, images)
         except Exception as e:
@@ -1270,6 +1326,46 @@ class _IconPreviewView(QtWidgets.QWidget):
 
 
 # --------------------------------------------------------------------------- 容器控件
+class _FrameSlider(QtWidgets.QSlider):
+    """Scrub directly to the pointer, including presses outside the handle."""
+
+    def _seekAt(self, event):
+        option = QtWidgets.QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        slider = QtWidgets.QStyle.CC_Slider
+        handle = style.subControlRect(slider, option, QtWidgets.QStyle.SC_SliderHandle, self)
+        groove = style.subControlRect(slider, option, QtWidgets.QStyle.SC_SliderGroove, self)
+        span = max(1, groove.width() - handle.width())
+        offset = event.position().x() - groove.left() - handle.width() / 2
+        frame = style.sliderValueFromPosition(self.minimum(), self.maximum(),
+                                              round(offset), span, option.upsideDown)
+        self.setValue(frame)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton:
+            self.setSliderDown(True)
+            self._seekAt(event)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown():
+            self._seekAt(event)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self.isSliderDown():
+            self._seekAt(event)
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class PreviewGLWidget(QtWidgets.QWidget):
     """drop-in 替换 PreviewWidget 的 FBX 三维预览控件。"""
 
@@ -1318,6 +1414,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._anim_order = []
         self._skin_cache = {}           # rig path -> (mtime, SkinData)  (worker 线程共享)
         self._skin_lock = threading.Lock()
+        self._action_cancelled = threading.Event()
 
         self._buildUI()
 
@@ -1342,6 +1439,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
             return
         self._closed = True
         self._cancelled.set()
+        self._action_cancelled.set()
         self._load_timer.stop()
         self._surface_request_serial += 1
         self._pending_fbx = self._pending_icon = None
@@ -1362,6 +1460,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
     def _buildUI(self):
         vLayout = QtWidgets.QVBoxLayout(self)
         vLayout.setContentsMargins(0, 0, 0, 0)
+        vLayout.setSpacing(0)
         vLayout.setSpacing(0)
 
         self._stack = QtWidgets.QStackedWidget(self)
@@ -1388,6 +1487,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._stack.addWidget(self._loading_label)          # index 2
 
         vLayout.addWidget(self._stack)
+        self._buildPlaybackBar(vLayout)
 
         # 多皮肤切换条浮在预览画面底部，不再单独占一行高度。只有发现至少两套
         # Icon+FBX 配对时才显示；按钮图异步加载，不在主线程同步读取网络图片。
@@ -1403,8 +1503,11 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self.title_label = QtWidgets.QLabel(self)
         self.title_label.setStyleSheet(
             "color: rgb(150, 150, 150);background-color: rgb(29, 29, 29);")
-        self.title_label.setFixedHeight(45)
         self.title_label.setFont(QtGui.QFont(u"Microsoft YaHei UI", 10))
+        self.title_label.setTextFormat(QtCore.Qt.PlainText)
+        self.title_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.title_label.setFixedHeight(self.title_label.fontMetrics().height() + 4)
+        self.title_label.setIndent(4)
         vLayout.addWidget(self.title_label)
 
         # 左右箭头覆盖在 FBX 预览区两侧，不占用模型视口宽度。
@@ -1435,6 +1538,96 @@ class PreviewGLWidget(QtWidgets.QWidget):
         # QStackedWidget 每次切换“加载中/GL/Icon”都会把新页面 raise 到最上层，
         # 覆盖掉它的直接子控件。切页完成后的下一轮事件再把所有悬浮控件提回来。
         self._stack.currentChanged.connect(self._schedulePreviewOverlayRefresh)
+        self._stack.currentChanged.connect(self._syncPlaybackBar)
+
+    def _buildPlaybackBar(self, layout):
+        self._playback_bar = QtWidgets.QWidget(self)
+        self._playback_bar.setFixedHeight(24)
+        row = QtWidgets.QHBoxLayout(self._playback_bar)
+        row.setContentsMargins(4, 1, 7, 1)
+        row.setSpacing(2)
+        style = self.style()
+        self._playback_bar.setStyleSheet(
+            "QToolButton { border: 0; border-radius: 3px; background: transparent; }"
+            "QToolButton:hover, QToolButton:focus { background: #42464c; }"
+            "QToolButton:pressed { background: #505862; }"
+            "QSlider::groove:horizontal { height: 3px; background: #54575c; }"
+            "QSlider::sub-page:horizontal { background: #709bc5; }"
+            "QSlider::handle:horizontal { width: 8px; margin: -5px 0; border: 0;"
+            " border-radius: 2px; background: #ccd5df; }")
+
+        def mediaIcon(symbol):
+            # Native Windows media glyphs are black even under the tool's dark QSS.
+            pixmap = style.standardIcon(symbol).pixmap(QtCore.QSize(32, 32))
+            painter = QtGui.QPainter(pixmap)
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
+            painter.fillRect(pixmap.rect(), QtGui.QColor("#d8dce1"))
+            painter.end()
+            return QtGui.QIcon(pixmap)
+
+        def button(icon, label, callback):
+            control = QtWidgets.QToolButton(self._playback_bar)
+            control.setAutoRaise(True)
+            control.setFixedSize(24, 22)
+            control.setIconSize(QtCore.QSize(16, 16))
+            control.setIcon(icon)
+            control.setToolTip(label)
+            control.setAccessibleName(label)
+            control.clicked.connect(callback)
+            row.addWidget(control)
+            return control
+
+        icons = QtWidgets.QStyle.StandardPixmap
+        self._play_icons = (mediaIcon(icons.SP_MediaPlay), mediaIcon(icons.SP_MediaPause))
+        self._play_button = button(self._play_icons[0], "播放",
+                                   lambda: self._gl_view.setPlaying(
+                                       not self._gl_view._anim_timer.isActive()))
+        button(mediaIcon(icons.SP_MediaSeekBackward), "上一帧",
+               lambda: self._gl_view.seekFrame(self._gl_view._cur_frame - 1))
+        button(mediaIcon(icons.SP_MediaSeekForward), "下一帧",
+               lambda: self._gl_view.seekFrame(self._gl_view._cur_frame + 1))
+        self._frame_slider = _FrameSlider(QtCore.Qt.Horizontal, self._playback_bar)
+        self._frame_slider.setAccessibleName("动画时间线")
+        self._frame_slider.setPageStep(1)
+        self._frame_slider.sliderPressed.connect(lambda: self._gl_view.setPlaying(False))
+        self._frame_slider.valueChanged.connect(lambda frame: self._gl_view.seekFrame(frame))
+        row.addWidget(self._frame_slider, 1)
+        self._frame_counter = QtWidgets.QLabel(self._playback_bar)
+        self._frame_counter.setAccessibleName("当前帧 / 总帧数")
+        self._frame_counter.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        row.addWidget(self._frame_counter)
+        layout.addWidget(self._playback_bar)
+        self._playback_bar.hide()
+
+    def _syncPlaybackBar(self, *_args):
+        view = self._gl_view
+        if self._closed:
+            return
+        visible = (view is not None and self._stack.currentWidget() is view
+                   and view._is_animated and view._frame_count > 1)
+        if self._playback_bar.isVisibleTo(self) != visible:
+            self._playback_bar.setVisible(visible)
+            self._schedulePreviewOverlayRefresh()
+        if visible:
+            playing = view._anim_timer.isActive()
+            label = "暂停" if playing else "播放"
+            self._play_button.setIcon(self._play_icons[int(playing)])
+            self._play_button.setToolTip(label)
+            self._play_button.setAccessibleName(label)
+            with QtCore.QSignalBlocker(self._frame_slider):
+                self._frame_slider.setRange(0, view._frame_count - 1)
+            total = str(view._frame_count)
+            metrics = self._frame_counter.fontMetrics()
+            digit_width = max(metrics.horizontalAdvance(d) for d in "0123456789")
+            self._frame_counter.setFixedWidth(
+                digit_width * len(total) + metrics.horizontalAdvance(" / " + total) + 2)
+            self._syncFrame(view._cur_frame)
+
+    def _syncFrame(self, frame):
+        if not self._closed and not self._playback_bar.isHidden():
+            with QtCore.QSignalBlocker(self._frame_slider):
+                self._frame_slider.setValue(frame)
+            self._frame_counter.setText("%d / %d" % (frame + 1, self._frame_slider.maximum() + 1))
 
     def _makeSurfaceArrow(self, icon_path, step, tooltip):
         button = QtWidgets.QToolButton(self._stack)
@@ -1457,6 +1650,8 @@ class PreviewGLWidget(QtWidgets.QWidget):
         view.initFailed.connect(self._onGLFailed)
         view.contextMenuRequested.connect(self._showPreviewContextMenu)
         view.contextReady.connect(self._restoreCurrentPreview)
+        view.playbackChanged.connect(self._syncPlaybackBar)
+        view.frameChanged.connect(self._syncFrame)
         self._gl_generation += 1
         return view
 
@@ -1508,6 +1703,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
         if self._stack.currentIndex() == self._PAGE_FALLBACK and self._fallback_pixmap:
             self._applyFallbackPixmap()
         super(PreviewGLWidget, self).resizeEvent(e)
+        self._refreshTitle()
         self._positionPreviewOverlays()
 
     def showEvent(self, e):
@@ -1654,12 +1850,22 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._name = str(name) if name is not None else None
         self._base_name = self._name
         self._base_zh_name = str(zh_name) if zh_name is not None else None
-        self._setTitleText(self._base_name, self._base_zh_name)
+        self._refreshTitle()
 
-    def _setTitleText(self, name, zh_name):
-        name_text = "" if name is None else str(name)
-        zh_text = "" if zh_name is None else str(zh_name)
-        self.title_label.setText(u"Name： " + name_text + u"\n中文名： " + zh_text)
+    def _refreshTitle(self):
+        name = self._base_name
+        if 0 <= self._surface_index < len(self._surface_variants):
+            fbx = self._surface_variants[self._surface_index][2]
+            name = os.path.splitext(os.path.basename(fbx))[0]
+        action = os.path.splitext(os.path.basename(self._selected_action or ""))[0]
+        zh_name = (self._base_zh_name or "").strip()
+        asset = f"{name} （{zh_name}）" if name and zh_name else name or zh_name
+        parts = (asset, action)
+        caption = " / ".join(" ".join(p.splitlines()) for p in parts if p)
+        self.title_label.setAccessibleName(caption)
+        width = max(0, self.title_label.width() - 2 * self.title_label.indent())
+        self.title_label.setText(self.title_label.fontMetrics().elidedText(
+            caption, QtCore.Qt.ElideMiddle, width))
 
     def refreshThumbnail(self, path, image):
         """Refresh the current fallback image without reloading the FBX preview."""
@@ -1743,6 +1949,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._thumbnail_loader.clearProtectedPaths(self._thumbnail_protection_key)
         self._surface_variants = []
         self._surface_index = -1
+        self._refreshTitle()
         self._surface_buttons = {}
         if not hasattr(self, '_surface_layout'):
             return
@@ -1822,7 +2029,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._surface_index = index
         self._updateSurfaceButtonState()
         surface, icon_path, fbx_path = self._surface_variants[index]
-        self._setTitleText(os.path.splitext(os.path.basename(fbx_path))[0], self._base_zh_name)
+        self._refreshTitle()
 
         # 取消尚未触发的主 <asset>.fbx 防抖加载，避免它晚于皮肤选择并覆盖当前模型。
         self._load_timer.stop()
@@ -1838,6 +2045,7 @@ class PreviewGLWidget(QtWidgets.QWidget):
     def clear(self):
         if self._closed:
             return
+        self._action_cancelled.set()
         self._load_timer.stop()
         self._surface_request_serial += 1
         self._pending_fbx = None
@@ -1870,14 +2078,17 @@ class PreviewGLWidget(QtWidgets.QWidget):
             return
         norm = action_path.replace("\\", "/") if action_path else ""
         self._selected_action = norm or None
+        self._refreshTitle()
         rig = self._current_fbx
         if not norm or rig is None or self._gl_failed or self._gl_view is None \
                 or not os.path.isfile(norm):
+            self._action_cancelled.set()
             self._current_action = None
             self._showRigStatic()
             return
         if norm == self._current_action:
             return
+        self._action_cancelled.set()
         self._current_action = norm
 
         cached = self._animCacheGet(rig, norm)
@@ -1888,8 +2099,11 @@ class PreviewGLWidget(QtWidgets.QWidget):
             return
 
         self._showPageForCurrentMode(self._PAGE_LOADING)
+        self._action_cancelled = threading.Event()
+        static = self._cache.get(rig)
         self._pool.start(_CombineTask(rig, norm, self._csignals,
-                                      self._skin_cache, self._skin_lock, self._cancelled))
+                                      self._skin_cache, self._skin_lock, self._action_cancelled,
+                                      static[3] if static else None))
 
     def _rigStaticMd(self, rig):
         """从静态缓存取 rig 的 MeshData(作动画不支持时的回退);无则 None。"""
@@ -1965,8 +2179,10 @@ class PreviewGLWidget(QtWidgets.QWidget):
         self._fallback_icon = fallback_icon or self._fallback_icon
 
         if self._gl_failed or self._gl_view is None or not norm or not os.path.isfile(norm):
+            self._action_cancelled.set()
             self._current_fbx = None
             self._selected_action = None
+            self._refreshTitle()
             self._showFallback(self._fallback_icon)
             return
 
@@ -1975,9 +2191,11 @@ class PreviewGLWidget(QtWidgets.QWidget):
                 self._showFallback(self._fallback_icon)
             return  # 去重
 
+        self._action_cancelled.set()
         self._current_fbx = norm
         self._current_action = None     # 切换资产 -> 回到静态
         self._selected_action = None
+        self._refreshTitle()
 
         cached = self._cacheGet(norm)
         if cached is not None:

@@ -1,7 +1,19 @@
 # CGTools Asset Bridge
 
 `CGToolsAssetBridge` 是 `AssetsManagerForUE` 使用的 UE 5.7 原生编辑器桥接插件。  
-当前版本：`1.3.3`。
+当前版本：`1.3.5`。
+
+`1.3.5` 新增 `drop_fbx_files_at_screen_position`：按释放时的桌面像素坐标命中
+真实内容浏览器控件，将选中 FBX 交给 UE 原生外部文件拖入处理，支持当前目录、
+目录树/文件夹卡片和浮动浏览器。不使用焦点目录、不向关卡投放、不复制 uasset。
+返回空字符串仅表示原生控件处理了拖入，其他字符串为错误；导入、参数/骨架、覆盖和取消均由 UE 负责。
+Python 与本桥需配套更新，原有 1.3.4 的递归依赖及此前 API 保留。
+
+`1.3.4` 新增后台专用 `resolve_external_category_dependencies`：一次接受整个蓝图分类的全部主包，
+按依赖波次只扫描可达包元数据，递归去重并返回源包文件和需要目标工程提供的包列表。
+此方法只允许带 `-CGToolsDependencyWorker` 的独立 commandlet 调用，不加载外部 UObjects。
+`find_unavailable_dependency_packages` 在实际编辑器只读检查挂载资源及已加载脚本包，
+不会代替用户安装、启用或加载插件。保留原有特效单资源 API。配套 AssetsManager 仍为 4.4.5。
 
 `1.3.3` 新增 `export_external_vfx_thumbnail(资产文件, Content目录, 输出PNG)`，返回空字符串表示成功、`NO_THUMBNAIL|原因` 表示确实缺图、`ERROR|原因` 表示读取失败。该接口只允许独立、无人值守且带 `-CGToolsThumbnailWorker` 参数的进程调用，避免当前编辑器线程加载外部特效。优先读取标准缩略图，其次读取 Niagara/Cascade 内部预览纹理；只读挂载外部 Content，不保存或迁移源资产。原有标准缩略图 API 保留兼容。
 
@@ -13,8 +25,7 @@
 
 正式版 `AssetsManagerForUE` 会通过 UE Python 暴露的 `unreal.CGToolsAssetBridgeLibrary` 调用这个插件。删除或停用后：
 
-- 资产和蓝图的已知整包仍然可以复制进当前工程，但特效 Tab 无法从单个
-  `.uasset` 递归解析材质、贴图、Niagara 等包依赖；
+- 资产的已知整包仍可复制，但蓝图分类和特效 Tab 无法递归解析材质、贴图、动画、Niagara 等包依赖；
 - 已加载的绿色资产卡片不能再精确拖放到鼠标松手所在的关卡视口位置；
 - 蓝图和特效 Tab 无法读取工程外 `.uasset` 内嵌的原生缩略图，只能回退到通用图标；
 - Python 会提示“未启用 CGToolsAssetBridge 插件”。

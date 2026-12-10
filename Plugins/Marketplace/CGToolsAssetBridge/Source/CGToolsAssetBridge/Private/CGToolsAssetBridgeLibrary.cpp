@@ -9,6 +9,8 @@
 #include "Engine/Blueprint.h"
 #include "Engine/Texture2D.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Input/DragAndDrop.h"
+#include "Layout/WidgetPath.h"
 #include "GenericPlatform/ICursor.h"
 #include "HAL/FileManager.h"
 #include "ImageUtils.h"
@@ -30,6 +32,74 @@
 #include "UnrealClient.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogCGToolsAssetBridge, Log, All);
+
+FString UCGToolsAssetBridgeLibrary::DropFbxFilesAtScreenPosition(
+    const TArray<FString>& FilePaths, int32 ScreenX, int32 ScreenY)
+{
+    FString OutError;
+    if (!IsInGameThread() || !GEditor || !FSlateApplication::IsInitialized() || FilePaths.IsEmpty())
+    {
+        OutError = TEXT("没有可用的编辑器或动作 FBX");
+        return OutError;
+    }
+    TArray<FString> Files;
+    for (const FString& File : FilePaths)
+    {
+        FString FullPath = FPaths::ConvertRelativePathToFull(File);
+        FPaths::NormalizeFilename(FullPath);
+        if (!FPaths::GetExtension(FullPath).Equals(TEXT("fbx"), ESearchCase::IgnoreCase)
+            || !IFileManager::Get().FileExists(*FullPath))
+        {
+            OutError = FString::Printf(TEXT("动作 FBX 不存在或格式无效：%s"), *File);
+            return OutError;
+        }
+        Files.AddUnique(MoveTemp(FullPath));
+    }
+
+    FSlateApplication& Slate = FSlateApplication::Get();
+    const FVector2D Position(ScreenX, ScreenY);
+    // Use Slate's actual hit path, including floating browsers and hovered folder
+    // rows. Never fall back to the focused browser or a hard-coded /Game path.
+    const FWidgetPath Path = Slate.LocateWindowUnderMouse(Position, Slate.GetInteractiveTopLevelWindows());
+    int32 BrowserIndex = INDEX_NONE;
+    bool bContentArea = false;
+    for (int32 Index = 0; Index < Path.Widgets.Num(); ++Index)
+    {
+        const FName Type = Path.Widgets[Index].Widget->GetType();
+        if (Type == FName(TEXT("SContentBrowser")))
+        {
+            BrowserIndex = Index;
+        }
+        if (BrowserIndex != INDEX_NONE &&
+            (Type == FName(TEXT("SAssetView")) || Type == FName(TEXT("SPathView"))))
+        {
+            bContentArea = true;
+        }
+    }
+    if (!bContentArea || BrowserIndex == INDEX_NONE)
+    {
+        OutError = TEXT("请将动作拖到内容浏览器的资源区域或目标文件夹后松开");
+        return OutError;
+    }
+
+    const TSet<FKey> Buttons;
+    const FPointerEvent Pointer(0, Position, Position, Buttons, EKeys::LeftMouseButton,
+        0.0f, FModifierKeysState());
+    const FDragDropEvent Drop(Pointer, FExternalDragOperation::NewFiles(MoveTemp(Files)));
+    // Bubble just like a native external-file drop. Folder rows get first refusal;
+    // the asset view handles its current directory. UE schedules import next tick
+    // and owns the import/options/overwrite/cancel UI and destination validation.
+    for (int32 Index = Path.Widgets.Num() - 1; Index > BrowserIndex; --Index)
+    {
+        const FArrangedWidget& Target = Path.Widgets[Index];
+        if (Target.Widget->OnDrop(Target.Geometry, Drop).IsEventHandled())
+        {
+            return FString();
+        }
+    }
+    OutError = TEXT("该内容浏览器位置不接受 FBX 导入，请选择可写入的资源目录");
+    return OutError;
+}
 
 namespace
 {
@@ -253,7 +323,7 @@ namespace
 
 FString UCGToolsAssetBridgeLibrary::GetBridgeVersion()
 {
-    return TEXT("1.3.3");
+    return TEXT("1.3.5");
 }
 
 bool UCGToolsAssetBridgeLibrary::GetExternalAssetClassNames(
@@ -556,6 +626,134 @@ bool UCGToolsAssetBridgeLibrary::ResolveExternalAssetDependencies(
         TEXT("Resolved external dependency closure: %s -> %d packages, %d missing"),
         *SourceFile, OutPackageFiles.Num(), OutMissingPackages.Num());
     return true;
+}
+
+void UCGToolsAssetBridgeLibrary::ResolveExternalCategoryDependencies(
+    const TArray<FString>& AssetFilePaths,
+    const FString& SourceContentRoot,
+    TArray<FString>& OutPackageFiles,
+    TArray<FString>& OutRequiredPackages,
+    FString& OutError)
+{
+    OutPackageFiles.Reset();
+    OutRequiredPackages.Reset();
+    OutError.Reset();
+    if (!IsInGameThread() || !IsRunningCommandlet() ||
+        !FParse::Param(FCommandLine::Get(), TEXT("CGToolsDependencyWorker")))
+    {
+        OutError = TEXT("分类依赖解析必须在独立后台进程中运行");
+        return;
+    }
+    FString ContentRoot = FPaths::ConvertRelativePathToFull(SourceContentRoot);
+    FPaths::NormalizeDirectoryName(ContentRoot);
+    if (!FPaths::DirectoryExists(ContentRoot) || AssetFilePaths.IsEmpty())
+    {
+        OutError = TEXT("没有可解析的分类包或 Content 目录");
+        return;
+    }
+    const FString ContentSlash = ContentRoot / TEXT("");
+    // Each helper owns this mount and exits after one request.
+    const FString MountRoot = TEXT("/CGToolsCategoryDependency");
+    const FString MountPoint = MountRoot / TEXT("");
+    FPackageName::RegisterMountPoint(MountPoint, ContentSlash);
+    ON_SCOPE_EXIT { FPackageName::UnRegisterMountPoint(MountPoint, ContentSlash); };
+    IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(
+        TEXT("AssetRegistry")).Get();
+    TArray<FName> Queue;
+    for (const FString& File : AssetFilePaths)
+    {
+        FString Full = FPaths::ConvertRelativePathToFull(File);
+        FPaths::NormalizeFilename(Full);
+        FString Relative = Full;
+        const FString Ext = FPaths::GetExtension(Full, true);
+        if (!FPaths::FileExists(Full) ||
+            (!Ext.Equals(TEXT(".uasset"), ESearchCase::IgnoreCase) &&
+             !Ext.Equals(TEXT(".umap"), ESearchCase::IgnoreCase)) ||
+            !FPaths::MakePathRelativeTo(Relative, *ContentSlash) ||
+            Relative.StartsWith(TEXT("..")) || FPaths::IsRelative(Relative) == false)
+        {
+            OutError = TEXT("分类包不存在或不在源 Content 内");
+            return;
+        }
+        Queue.AddUnique(FName(*(MountRoot / FPaths::ChangeExtension(Relative, TEXT("")))));
+    }
+    TSet<FName> Visited;
+    TSet<FString> Required;
+    while (!Queue.IsEmpty())
+    {
+        TArray<FName> Batch = MoveTemp(Queue);
+        Queue.Reset();
+        TArray<FString> Files;
+        TArray<FName> Packages;
+        for (const FName& Package : Batch)
+        {
+            if (Visited.Contains(Package)) { continue; }
+            Visited.Add(Package);
+            FString File;
+            if (!ResolvePackageFile(Package.ToString(), MountRoot, ContentRoot, File))
+            {
+                Required.Add(ToGamePackage(Package.ToString(), MountRoot));
+                continue;
+            }
+            Packages.Add(Package);
+            Files.Add(File);
+        }
+        if (Files.IsEmpty()) { continue; }
+        // Scan only reachable packages in batches; never scan the entire library.
+        Registry.ScanFilesSynchronous(Files, true);
+        for (int32 Index = 0; Index < Packages.Num(); ++Index)
+        {
+            TArray<FAssetData> Assets;
+            Registry.GetAssetsByPackageName(Packages[Index], Assets);
+            if (Assets.IsEmpty())
+            {
+                OutError = FString::Printf(TEXT("UE 无法读取依赖包元数据: %s"), *Files[Index]);
+                return;
+            }
+            OutPackageFiles.Add(Files[Index]);
+            TArray<FName> Dependencies;
+            Registry.GetDependencies(Packages[Index], Dependencies);
+            for (const FName& Dependency : Dependencies)
+            {
+                const FString Name = Dependency.ToString();
+                if (Name.StartsWith(TEXT("/Memory/")) || Name.StartsWith(TEXT("/Temp/")))
+                { continue; }
+                const FString Mounted = ToMountedPackage(Name, MountRoot);
+                if (!Mounted.IsEmpty())
+                {
+                    if (!Visited.Contains(FName(*Mounted))) { Queue.AddUnique(FName(*Mounted)); }
+                }
+                else { Required.Add(Name); }
+            }
+        }
+    }
+    OutPackageFiles.Sort();
+    OutRequiredPackages = Required.Array();
+    OutRequiredPackages.Sort();
+    return;
+}
+
+TArray<FString> UCGToolsAssetBridgeLibrary::FindUnavailableDependencyPackages(
+    const TArray<FString>& PackageNames)
+{
+    TArray<FString> Missing;
+    for (const FString& Name : PackageNames)
+    {
+        bool Available = false;
+        if (IsInGameThread())
+        {
+            if (Name.StartsWith(TEXT("/Script/")))
+            {
+                // A DLL on disk may belong to a disabled plugin. Require its
+                // script package in this editor; do not enable or load plugins.
+                Available = FindPackage(nullptr, *Name) != nullptr;
+            }
+            else { Available = FPackageName::DoesPackageExist(Name); }
+        }
+        if (!Available) { Missing.AddUnique(Name); }
+    }
+    Missing.Sort();
+    return Missing;
 }
 
 bool UCGToolsAssetBridgeLibrary::ExportExternalAssetThumbnail(

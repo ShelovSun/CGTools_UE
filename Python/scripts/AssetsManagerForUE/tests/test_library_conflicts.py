@@ -130,8 +130,15 @@ class LibraryConflictTests(unittest.TestCase):
                         self.populate_card(ui, content / names[0], path, "Team1")
                         load = ui.loadBlueprintCategory
                         register_name = "_registerCategoryPlan"
-                        builder_patch = mock.patch.object(ui, "_startCategoryReplacement",
-                                                         side_effect=AssertionError("whole category replacement"))
+                        # The metadata worker has its own async/native coverage;
+                        # retain real files and the actual conflict/copy pipeline here.
+                        def resolved(name, category, object_path=""):
+                            checked = ue_asset_service.query_filesystem_state(
+                                copy.deepcopy(plan), verify_content=True)
+                            checked["locate_object_path"] = object_path
+                            ui._useCategoryPlan(name, checked)
+                        builder_patch = mock.patch.object(ui, "_startCategoryDependencies",
+                                                         side_effect=resolved)
                     else:
                         plan = ue_asset_service._build_package_file_import_plan(
                             [content / name for name in names], content, content / names[0], target,

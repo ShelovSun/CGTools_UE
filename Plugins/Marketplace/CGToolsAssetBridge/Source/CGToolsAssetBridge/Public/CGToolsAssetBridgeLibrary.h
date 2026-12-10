@@ -15,6 +15,12 @@ class CGTOOLSASSETBRIDGE_API UCGToolsAssetBridgeLibrary : public UBlueprintFunct
     GENERATED_BODY()
 
 public:
+    /** Deliver external FBX files to the Content Browser widget under the release
+     * position. Empty string means handled (not import completed); otherwise error. */
+    UFUNCTION(BlueprintCallable, Category = "CGTools|AssetBridge")
+    static FString DropFbxFilesAtScreenPosition(
+        const TArray<FString>& FilePaths, int32 ScreenX, int32 ScreenY);
+
     UFUNCTION(BlueprintPure, Category = "CGTools|AssetBridge")
     static FString GetBridgeVersion();
 
@@ -57,6 +63,23 @@ public:
         TArray<FString>& OutPackageFiles,
         TArray<FString>& OutMissingPackages,
         FString& OutError);
+
+    /** Worker-only batch closure. Reads package metadata without loading source UObjects.
+     * Missing source /Game and external engine/plugin/script packages must be checked
+     * in the actual destination editor, rather than the isolated worker project.
+     */
+    UFUNCTION(BlueprintCallable, Category = "CGTools|AssetBridge")
+    static void ResolveExternalCategoryDependencies(
+        const TArray<FString>& AssetFilePaths,
+        const FString& SourceContentRoot,
+        TArray<FString>& OutPackageFiles,
+        TArray<FString>& OutRequiredPackages,
+        FString& OutError);
+
+    /** Read-only check against the actual editor's mounted content and loaded modules. */
+    UFUNCTION(BlueprintCallable, Category = "CGTools|AssetBridge")
+    static TArray<FString> FindUnavailableDependencyPackages(
+        const TArray<FString>& PackageNames);
 
     /** Place using the exact Qt mouse-release position in virtual-desktop coordinates. */
     UFUNCTION(BlueprintCallable, Category = "CGTools|AssetBridge")

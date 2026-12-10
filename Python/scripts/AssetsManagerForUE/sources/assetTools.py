@@ -413,6 +413,7 @@ class AssetToolsUI(QtWidgets.QWidget):
             action.importActionRequested.connect(self.importActionFile)
             action.loadActionsRequested.connect(self.loadActionFiles)
             action.importActionsRequested.connect(self.importActionFiles)
+            action.actionFilesDropped.connect(self.dropActionFiles)
             action.setLoadBusy(self._action_batch.active or self._copy_thread is not None)
 
             if self._preview_placeholder is not None:
@@ -1592,6 +1593,16 @@ class AssetToolsUI(QtWidgets.QWidget):
                 self._action_batch_result = ("failed", str(message))
             else:
                 QtWidgets.QMessageBox.warning(self, u"加载动作失败", str(message))
+
+    def dropActionFiles(self, payload):
+        if (self._copy_thread is not None or self._load_check.isRunning()
+                or self._action_batch.active):
+            self.infoMsg("warning", u"已有资产或动作正在处理，请等待完成")
+            return
+        from .action_drag_service import drop_action_files
+        accepted, error = drop_action_files(payload, unreal)
+        self.infoMsg("info" if accepted else "warning",
+                     u"已交给 UE 导入，请在导入窗口中确认参数和骨架" if accepted else error)
 
     def importActionFile(self, action_fbx=None):
         """

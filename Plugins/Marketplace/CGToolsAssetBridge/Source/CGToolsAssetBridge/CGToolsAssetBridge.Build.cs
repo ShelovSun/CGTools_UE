@@ -19,6 +19,7 @@ public class CGToolsAssetBridge : ModuleRules
             "AssetRegistry",
             "ImageWrapper",
             "ImageCore",
+            "InputCore",
             "LevelEditor",
             "Niagara",
             "Slate",

@@ -10,8 +10,10 @@
 """
 
 import datetime
+import bisect
 import os
 import threading
+import weakref
 
 from PySide6 import QtCore
 from PySide6 import QtGui
@@ -21,6 +23,240 @@ __all__ = ["AssetActionWidget"]
 
 
 _SORT_VALUE_ROLE = int(QtCore.Qt.UserRole) + 1
+
+
+class _ActionTree(QtWidgets.QTreeWidget):
+    """Nonblocking drag: keep the editor ticking while Qt owns the mouse."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = weakref.proxy(owner)
+        self._drag_paths = []
+        self._drag_label = None
+        self._press_origin = None
+        self._press_kind = None
+        self._rubber_band = QtWidgets.QRubberBand(QtWidgets.QRubberBand.Rectangle, self.viewport())
+        self._box_rows = []
+        self._box_scroll_timer = QtCore.QTimer(self)
+        self._box_scroll_timer.setInterval(40)
+        self._box_scroll_timer.timeout.connect(self._scrollBox)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.DragOnly)
+
+    def mousePressEvent(self, event):
+        self.cancelDrag()
+        point = event.position().toPoint()
+        if event.button() == QtCore.Qt.LeftButton and self.itemAt(point) is None:
+            # Do not give Qt an invalid pressed index: its default range anchor
+            # can then select rows all the way to the end of the list.
+            self.setFocus(QtCore.Qt.MouseFocusReason)
+            self._press_origin = point
+            self._press_kind = 'blank'
+            self._box_anchor = point + QtCore.QPoint(self.horizontalOffset(), self.verticalOffset())
+            self._box_mouse = point
+            self._box_modifiers = event.modifiers()
+            self._box_base = self.selectionModel().selection()
+            offset = QtCore.QPoint(self.horizontalOffset(), self.verticalOffset())
+            self._box_rows = []
+            for row in range(self.topLevelItemCount()):
+                item = self.topLevelItem(row)
+                if not item.isHidden():
+                    rect = self.visualItemRect(item).translated(offset)
+                    selectable = bool(item.flags() & QtCore.Qt.ItemIsSelectable
+                                      and item.flags() & QtCore.Qt.ItemIsEnabled)
+                    self._box_rows.append((row, rect, selectable))
+            self._box_tops = [rect.top() for _, rect, _ in self._box_rows]
+            self._box_bottoms = [rect.bottom() for _, rect, _ in self._box_rows]
+            if not self._box_modifiers & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier):
+                self.clearSelection()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+        if event.button() == QtCore.Qt.LeftButton:
+            self._press_origin = event.position().toPoint()
+            item = self.itemAt(self._press_origin)
+            self._press_kind = ('blank' if item is None else
+                                'file' if item.data(0, QtCore.Qt.UserRole) else 'preview')
+
+    def startDrag(self, supported_actions):
+        # Never enter QDrag.exec's nested OS loop inside the Slate-hosted Qt UI.
+        if (self._press_kind != 'file' or self._owner._closed
+                or self._owner._load_busy or self._owner._loading):
+            return
+        current = self.currentItem()
+        if current is None or not current.data(0, QtCore.Qt.UserRole):
+            return
+        paths = self._owner._selected_action_paths()
+        if not paths:
+            return
+        self.cancelDrag()
+        self._drag_paths = list(paths)
+        label = QtWidgets.QLabel(None, QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint)
+        label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        label.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        label.setStyleSheet("background:#26282b; color:white; border:1px solid #55a8e8; padding:7px;")
+        name = os.path.basename(paths[0]) if len(paths) == 1 else u"{0} 个动作 FBX".format(len(paths))
+        label.setText(name + u"\n松开导入到内容浏览器")
+        label.move(QtGui.QCursor.pos() + QtCore.QPoint(18, 22))
+        self._drag_label = label
+        label.show()
+        self.viewport().setCursor(QtCore.Qt.ClosedHandCursor)
+
+    def cancelDrag(self):
+        self._box_scroll_timer.stop()
+        self._box_rows = []
+        self._box_tops = []
+        self._box_bottoms = []
+        self._box_base = QtCore.QItemSelection()
+        self._press_origin = None
+        self._press_kind = None
+        self._drag_paths = []
+        self._rubber_band.hide()
+        if self._drag_label is not None:
+            self._drag_label.hide()
+            self._drag_label.deleteLater()
+            self._drag_label = None
+        self.viewport().unsetCursor()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_paths:
+            if not event.buttons() & QtCore.Qt.LeftButton:
+                self.cancelDrag()
+            elif self._drag_label is not None:
+                self._drag_label.move(event.globalPosition().toPoint() + QtCore.QPoint(18, 22))
+                event.accept()
+                return
+        if self._press_origin is not None and event.buttons() & QtCore.Qt.LeftButton:
+            if self._press_kind != 'blank':
+                # Row drags must not reach QTreeView's drag-selection branch,
+                # including vertical movement across other rows or columns.
+                if ((event.position().toPoint() - self._press_origin).manhattanLength()
+                        >= QtWidgets.QApplication.startDragDistance()):
+                    self.startDrag(QtCore.Qt.CopyAction)
+                event.accept()
+                return
+            self._box_mouse = event.position().toPoint()
+            self._updateBoxSelection()
+            if any(self._boxScrollDirections()):
+                if not self._box_scroll_timer.isActive():
+                    self._box_scroll_timer.start()
+            else:
+                self._box_scroll_timer.stop()
+            event.accept()
+            return
+        elif event.buttons() & QtCore.Qt.LeftButton:
+            # A cancelled press stays cancelled until release/new press.
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def _updateBoxSelection(self):
+        offset = QtCore.QPoint(self.horizontalOffset(), self.verticalOffset())
+        rect = QtCore.QRect(self._box_anchor, self._box_mouse + offset).normalized()
+        self._rubber_band.setGeometry(rect.translated(-offset).intersected(self.viewport().rect()))
+        self._rubber_band.show()
+        hits = QtCore.QItemSelection()
+        first = bisect.bisect_left(self._box_bottoms, rect.top())
+        last = bisect.bisect_right(self._box_tops, rect.bottom())
+        # Cache row geometry once per press; only rows in the vertical range
+        # participate during motion. Merge contiguous rows into selection spans.
+        spans = []
+        for row, bounds, selectable in self._box_rows[first:last]:
+            if selectable and bounds.intersects(rect):
+                if spans and row == spans[-1][1] + 1:
+                    spans[-1][1] = row
+                else:
+                    spans.append([row, row])
+        model = self.model()
+        for start, end in spans:
+            hits.select(model.index(start, 0), model.index(end, self.columnCount() - 1))
+        if self._box_modifiers & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier):
+            combined = QtCore.QItemSelection(self._box_base)
+            combined.merge(hits, QtCore.QItemSelectionModel.Toggle
+                           if self._box_modifiers & QtCore.Qt.ControlModifier
+                           else QtCore.QItemSelectionModel.Select)
+            hits = combined
+        self.selectionModel().select(hits, QtCore.QItemSelectionModel.ClearAndSelect)
+
+    def _boxScrollDirections(self):
+        if not self.hasAutoScroll():
+            return (0, 0)
+        margin = self.autoScrollMargin()
+        directions = []
+        for point, size, bar in ((self._box_mouse.x(), self.viewport().width(), self.horizontalScrollBar()),
+                                 (self._box_mouse.y(), self.viewport().height(), self.verticalScrollBar())):
+            direction = -1 if point < margin else 1 if point >= size - margin else 0
+            if ((direction < 0 and bar.value() <= bar.minimum())
+                    or (direction > 0 and bar.value() >= bar.maximum())):
+                direction = 0
+            directions.append(direction)
+        return directions
+
+    def _scrollBox(self):
+        if self._press_kind != 'blank' or not self._rubber_band.isVisible():
+            self._box_scroll_timer.stop()
+            return
+        directions = self._boxScrollDirections()
+        if not any(directions):
+            self._box_scroll_timer.stop()
+            return
+        for direction, bar in zip(directions, (self.horizontalScrollBar(), self.verticalScrollBar())):
+            if direction:
+                bar.triggerAction(QtWidgets.QAbstractSlider.SliderSingleStepAdd if direction > 0
+                                  else QtWidgets.QAbstractSlider.SliderSingleStepSub)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if (getattr(self, '_press_kind', None) == 'blank'
+                and self._rubber_band.isVisible()):
+            self._updateBoxSelection()
+
+    def mouseReleaseEvent(self, event):
+        paths = list(self._drag_paths)
+        position = event.globalPosition().toPoint()
+        boxed = self._press_kind == 'blank'
+        if boxed and self._rubber_band.isVisible():
+            self._box_mouse = event.position().toPoint()
+            self._updateBoxSelection()
+        self.cancelDrag()
+        if boxed:
+            event.accept()
+            return
+        if paths:
+            self.setState(QtWidgets.QAbstractItemView.NoState)
+            event.accept()
+            if (event.button() == QtCore.Qt.LeftButton and not self._owner._closed
+                    and not self._owner._load_busy
+                    and not self.rect().contains(self.mapFromGlobal(position))):
+                screen_position = self._nativeScreenPosition(position)
+                self._owner.actionFilesDropped.emit(dict(
+                    paths=paths, screen_x=screen_position.x(), screen_y=screen_position.y()))
+            return
+        super().mouseReleaseEvent(event)
+
+    @staticmethod
+    def _nativeScreenPosition(position):
+        # Qt uses device-independent global positions; Slate uses desktop pixels.
+        # Scale around the destination monitor origin, not the primary monitor.
+        screen = QtGui.QGuiApplication.screenAt(position)
+        if screen is None:
+            return position
+        origin = screen.geometry().topLeft()
+        delta = position - origin
+        scale = screen.devicePixelRatio()
+        return origin + QtCore.QPoint(round(delta.x() * scale), round(delta.y() * scale))
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and (self._drag_paths or self._press_kind == 'blank'):
+            self.cancelDrag()
+            self.setState(QtWidgets.QAbstractItemView.NoState)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event):
+        self.cancelDrag()
+        super().hideEvent(event)
 
 
 def _scan_action_files(action_dir, cancelled):
@@ -117,6 +353,7 @@ class AssetActionWidget(QtWidgets.QWidget):
     importActionRequested = QtCore.Signal(str)
     loadActionsRequested = QtCore.Signal(list)
     importActionsRequested = QtCore.Signal(list)
+    actionFilesDropped = QtCore.Signal(dict)
 
     def __init__(self, parent=None):
         super(AssetActionWidget, self).__init__(parent)
@@ -167,7 +404,8 @@ class AssetActionWidget(QtWidgets.QWidget):
         sl.addWidget(self._search)
         outer.addWidget(search_wrap)
 
-        self._list = QtWidgets.QTreeWidget(self)
+        self._list = _ActionTree(self)
+        self._list.setToolTip(u"拖动选中的动作 FBX 到内容浏览器，在目标目录松开即可导入")
         self._list.setStyleSheet(
             "QTreeWidget{background:rgb(35,36,39); border:none; color:rgb(215,215,215);}"
             "QTreeWidget::item{height:18px; padding:0px 3px; border:0px;}"
@@ -205,6 +443,8 @@ class AssetActionWidget(QtWidgets.QWidget):
     # ------------------------------------------------------------------ 对外接口
     def setLoadBusy(self, busy):
         self._load_busy = bool(busy)
+        if self._load_busy:
+            self._list.cancelDrag()
 
     def clear(self):
         """清空动作列表,显示占位提示。"""
@@ -223,6 +463,7 @@ class AssetActionWidget(QtWidgets.QWidget):
         self._title.setText(u"动作库：")
 
     def _cancel_pending(self):
+        self._list.cancelDrag()
         self._generation += 1
         self._cancelled.set()
         self._work_timer.stop()

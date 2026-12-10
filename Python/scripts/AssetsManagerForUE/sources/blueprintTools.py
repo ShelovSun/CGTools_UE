@@ -5,6 +5,7 @@
 from __future__ import absolute_import
 
 import hashlib
+import copy
 import os
 import time
 import uuid
@@ -202,6 +203,12 @@ class BlueprintToolsUI(QtWidgets.QWidget):
         self._backup_thread = None
         self._backup_worker = None
         self._replacement = None
+        self._dependency_job = None
+        self._dependency_category = ""
+        self._dependency_previous = None
+        self._closed = False
+        self._browser_sync_generation = 0
+        self._pending_browser_sync = None
         self._thumbnail_generation = 0
         self._thumbnail_queue = []
         self._thumbnail_bridge_error_reported = False
@@ -260,6 +267,10 @@ class BlueprintToolsUI(QtWidgets.QWidget):
             "QPushButton:hover{background:#2f8b49;}"
             "QPushButton:disabled{background:#454545; color:#888;}")
         toolbar.addWidget(self.load_button)
+        self.cancel_dependency_button = QtWidgets.QPushButton(u"取消解析")
+        self.cancel_dependency_button.hide()
+        self.cancel_dependency_button.clicked.connect(self._cancelCategoryDependencies)
+        toolbar.addWidget(self.cancel_dependency_button)
         self.search_edit = QtWidgets.QLineEdit()
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText(u"搜索当前分类的蓝图…")
@@ -609,7 +620,8 @@ class BlueprintToolsUI(QtWidgets.QWidget):
 
     def _operationIsRunning(self):
         return bool(
-            (self._copy_thread is not None and self._copy_thread.isRunning())
+            self._dependency_job is not None
+            or (self._copy_thread is not None and self._copy_thread.isRunning())
             or (self._backup_thread is not None and self._backup_thread.isRunning()))
 
     def _setOperationControls(self, enabled):
@@ -696,7 +708,12 @@ class BlueprintToolsUI(QtWidgets.QWidget):
         menu.addSeparator()
         menu.addAction(locate_action)
         menu.addAction(open_action)
-        ready = available and item.ueState() == "ready" and bool(item.ueMainObjectPath())
+        plan = item.uePlan() or {}
+        ignored_only = bool(
+            item.ueState() == "partial" and plan.get("ignored_missing_dependencies")
+            and not any(plan.get(key) for key in (
+                "missing_files", "different_files", "reload_error", "pending_reload_packages")))
+        ready = available and (item.ueState() == "ready" or ignored_only) and bool(item.ueMainObjectPath())
         locate_action.setEnabled(ready)
         open_action.setEnabled(ready)
         load_action.triggered.connect(
@@ -725,13 +742,125 @@ class BlueprintToolsUI(QtWidgets.QWidget):
             return
         category_name = str(item.itemData()[9])
         category = self._categories.get(category_name) or {}
+        self._browser_sync_generation += 1
+        self._pending_browser_sync = None
+        self._startCategoryDependencies(category_name, category, str(item.itemData()[10]))
+
+    def _startCategoryDependencies(self, category_name, category, object_path=""):
+        from .blueprint_dependencies import BlueprintDependencyJob
         try:
+            bridge = getattr(unreal, "CGToolsAssetBridgeLibrary", None)
+            if getattr(bridge, "find_unavailable_dependency_packages", None) is None:
+                raise RuntimeError(u"请更新 CGToolsAssetBridge 至 1.3.4 并重启 UE")
             previous = category.get("plan") or {}
-            plan = ue_asset_service.build_folder_import_plan(
-                category["folder"], category["content_root"], previous.get("target_root"))
-            plan = ue_asset_service.query_filesystem_state(plan, verify_content=True)
+            target_root = ue_asset_service._project_content_dir(None)
+            if (previous.get("target_root") and os.path.normcase(os.path.abspath(
+                    previous["target_root"])) != os.path.normcase(target_root)):
+                raise RuntimeError(u"当前工程已变化，请先刷新蓝图库")
+            engine_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.engine_dir())
+            job = BlueprintDependencyJob(engine_dir, category["folder"],
+                                         category["content_root"], target_root)
+            job.blueprint_object_path = object_path
+            self._dependency_job = job
+            self._dependency_category = category_name
+            self._dependency_previous = copy.deepcopy(previous)
+            job.finished.connect(lambda plan: self._categoryDependenciesReady(job, plan))
+            job.failed.connect(lambda error: self._categoryDependenciesFailed(job, error))
+            self._setCategoryProgress(category_name, 0, u"正在解析整个分类及依赖…")
+            self.infoMsg("info", u"正在解析整个分类及依赖，完成后将检查冲突…")
+            self._setOperationControls(False)
+            self.cancel_dependency_button.show()
+            job.start()
         except Exception as exc:
             self.infoMsg("error", u"检查蓝图分类失败：{0}".format(exc))
+
+    def _releaseDependencyJob(self):
+        job, self._dependency_job = self._dependency_job, None
+        category_name, self._dependency_category = self._dependency_category, ""
+        previous, self._dependency_previous = self._dependency_previous, None
+        self.cancel_dependency_button.hide()
+        if job is not None:
+            job.finished.disconnect()
+            job.failed.disconnect()
+        return job, category_name, previous
+
+    def _cancelCategoryDependencies(self):
+        job, category_name, previous = self._releaseDependencyJob()
+        if job is not None:
+            job.cancel()
+        if category_name in self._categories and previous is not None:
+            self._categories[category_name]["plan"] = previous
+            self._applyCategoryState(category_name)
+        self._setOperationControls(True)
+        self.infoMsg("info", u"已取消蓝图加载，工程文件未修改")
+
+    def _confirmMissingDependencies(self, missing):
+        box = QtWidgets.QMessageBox(self)
+        box.setObjectName("BlueprintMissingDependencies")
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle(u"蓝图依赖缺失")
+        box.setText(u"有 {0} 个依赖在源库和当前工程中不可用。".format(len(missing)))
+        shown = u"\n".join(missing[:10])
+        if len(missing) > 10:
+            shown += u"\n其余 {0} 项请展开详细信息查看。".format(len(missing) - 10)
+        box.setInformativeText(shown + u"\n\n"
+            u"可以忽略这些缺项，继续加载已找到的分类文件及依赖。\n"
+            u"缺项可能是残留引用，也可能影响部分蓝图的资源或功能。")
+        box.setDetailedText(u"\n".join(missing))
+        ignore = box.addButton(u"忽略继续加载", QtWidgets.QMessageBox.AcceptRole)
+        cancel = box.addButton(u"取消", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is ignore
+
+    def _categoryDependenciesFailed(self, job, error):
+        if self._closed or self._dependency_job is not job:
+            return
+        _job, category_name, previous = self._releaseDependencyJob()
+        if category_name in self._categories and previous is not None:
+            previous.update(state="error", message=str(error))
+            self._categories[category_name]["plan"] = previous
+            self._applyCategoryState(category_name)
+        self._setOperationControls(True)
+        self.infoMsg("error", str(error))
+        QtWidgets.QMessageBox.warning(self, u"蓝图依赖解析失败", str(error))
+
+    def _categoryDependenciesReady(self, job, plan):
+        if self._closed or self._dependency_job is not job:
+            return
+        try:
+            if os.path.normcase(os.path.abspath(plan["target_root"])) != os.path.normcase(
+                    ue_asset_service._project_content_dir(None)):
+                raise RuntimeError(u"当前工程已变化，请刷新后重新加载")
+            required = plan.get("required_dependency_packages") or []
+            missing = [str(value) for value in
+                       unreal.CGToolsAssetBridgeLibrary.find_unavailable_dependency_packages(required)]
+            plan["missing_dependencies"] = missing
+            plan.pop("ignored_missing_dependencies", None)
+            if missing:
+                proceed = self._confirmMissingDependencies(missing)
+                if self._closed or self._dependency_job is not job:
+                    return
+                if not proceed:
+                    self._cancelCategoryDependencies()
+                    return
+                plan["ignored_missing_dependencies"] = list(missing)
+            plan["locate_object_path"] = job.blueprint_object_path
+            # The helper cannot see pending reloads from this editor process.
+            pending = ue_asset_service._pending_reloads_for_plan(plan)
+            if pending:
+                plan.update(state="partial", pending_reload_packages=pending)
+        except Exception as exc:
+            self._categoryDependenciesFailed(job, str(exc))
+            return
+        _job, category_name, _previous = self._releaseDependencyJob()
+        self._setOperationControls(True)
+        self._useCategoryPlan(category_name, plan)
+
+    def _useCategoryPlan(self, category_name, plan):
+        category = self._categories.get(category_name)
+        if category is None or self._closed:
             return
         category["plan"] = plan
         self._applyCategoryState(category_name)
@@ -746,7 +875,7 @@ class BlueprintToolsUI(QtWidgets.QWidget):
             return
 
         self._startCategoryCopy(
-            category_name, plan, u"准备加载整个分类：{0}".format(category_name))
+            category_name, plan, u"准备加载整个分类及依赖：{0}".format(category_name))
 
     def _validatedReplacementPaths(self, plan):
         target_root = os.path.abspath(os.path.normpath(str(plan.get("target_root") or "")))
@@ -987,10 +1116,16 @@ class BlueprintToolsUI(QtWidgets.QWidget):
         try:
             self._setCategoryProgress(category_name, 100, u"正在刷新 UE Asset Registry…")
             plan = ue_asset_service.refresh_asset_registry(
-                plan, require_placeable=False)
+                plan, require_placeable=False, resolve_main=False)
         except Exception as exc:
             plan["state"] = "error"
             plan["message"] = u"UE 注册蓝图失败：{0}".format(exc)
+        ignored = list(plan.get("ignored_missing_dependencies") or [])
+        if ignored and plan.get("state") in ("ready", "partial", "conflict"):
+            if plan["state"] == "ready":
+                plan["state"] = "partial"
+                plan["message"] = u"可用文件加载完成"
+            plan["message"] += u"；已忽略 {0} 个缺失依赖".format(len(ignored))
         category = self._categories.get(category_name)
         if category is not None:
             category["plan"] = plan
@@ -1004,6 +1139,16 @@ class BlueprintToolsUI(QtWidgets.QWidget):
             self.infoMsg("warning", plan.get("message") or u"蓝图分类尚未完整加载")
         else:
             self.infoMsg("error", plan.get("message") or u"蓝图分类加载失败")
+        if (plan.get("state") in ("ready", "partial", "conflict")
+                and not plan.get("reload_error") and not plan.get("pending_reload_packages")):
+            object_path = str(plan.get("locate_object_path") or "")
+            missing_packages = {value.lower() for value in
+                                ue_asset_service._package_names_for_files(plan, "missing_files")}
+            if (object_path and object_path in (plan.get("package_object_paths") or [])
+                    and object_path.split(".", 1)[0].lower() not in missing_packages):
+                self._pending_browser_sync = (category_name, plan)
+                if self._copy_thread is None:
+                    self._flushBlueprintBrowserSync()
 
     def _copyFailed(self, message):
         category = self._categories.get(self._copy_category) or {}
@@ -1021,12 +1166,49 @@ class BlueprintToolsUI(QtWidgets.QWidget):
         self._copy_category = ""
         if not self._operationIsRunning():
             self._setOperationControls(True)
+        self._flushBlueprintBrowserSync()
+
+    def _flushBlueprintBrowserSync(self):
+        pending, self._pending_browser_sync = self._pending_browser_sync, None
+        if self._closed or pending is None:
+            return
+        generation = self._browser_sync_generation
+        # Release the copy thread and the Qt interaction before focusing Slate.
+        QtCore.QTimer.singleShot(80, lambda: self._syncBlueprintBrowser(pending, generation))
+
+    def _syncBlueprintBrowser(self, pending, generation, attempt=0):
+        if self._closed or generation != self._browser_sync_generation:
+            return
+        category_name, plan = pending
+        try:
+            if os.path.normcase(os.path.abspath(plan["target_root"])) != os.path.normcase(
+                    ue_asset_service._project_content_dir(None)):
+                return
+        except Exception:
+            return
+        try:
+            busy = unreal.AssetRegistryHelpers.get_asset_registry().is_loading_assets()
+        except Exception:
+            busy = False
+        if busy and attempt < 19:
+            # Bounded retries only during this explicit locate request. Do not
+            # repeatedly load a Blueprint which failed because of ignored refs.
+            QtCore.QTimer.singleShot(150, lambda: self._syncBlueprintBrowser(
+                pending, generation, attempt + 1))
+            return
+        message = plan.get("message") or u"蓝图加载完成"
+        if not busy and ue_asset_service.sync_to_content_browser(
+                plan["locate_object_path"], load_asset=False):
+            self.infoMsg("warning" if plan.get("state") != "ready" else "info",
+                         u"{0}：{1}；已在内容浏览器中定位".format(category_name, message))
+        else:
+            self.infoMsg("warning", u"{0}；内容浏览器定位失败，可右键手动定位".format(message))
 
     # -------------------------------------------------------------- 使用资源
     def locateBlueprint(self, item=None):
         item = item or self.card_list.currentItem()
         object_path = item.ueMainObjectPath() if item is not None else ""
-        if not object_path or not ue_asset_service.sync_to_content_browser(object_path):
+        if not object_path or not ue_asset_service.sync_to_content_browser(object_path, load_asset=False):
             self.infoMsg("warning", u"该蓝图尚未加载，或内容浏览器无法定位它")
 
     def openBlueprint(self, item=None):
@@ -1102,6 +1284,12 @@ class BlueprintToolsUI(QtWidgets.QWidget):
         messageBox.show_msg(self.message_icon, icon, self.message_label, str(text))
 
     def shutdownThreads(self):
+        self._closed = True
+        self._browser_sync_generation += 1
+        self._pending_browser_sync = None
+        job, _name, _previous = self._releaseDependencyJob()
+        if job is not None:
+            job.cancel()
         self._scan_generation += 1
         self._thumbnail_generation += 1
         self._thumbnail_queue = []
