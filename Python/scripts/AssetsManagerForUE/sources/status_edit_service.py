@@ -215,13 +215,13 @@ class StatusEditor(QtCore.QObject):
             return
         self._closeDetail()
         context = self.context
-        popup = (NameEditor(self.widget, row[field_index], cell.width())
+        popup = (NameEditor(self.widget.viewport(), row[field_index], cell.width())
                  if field[3] == "text" else ArtistPicker(self.widget, row[field_index]))
         self.detail_popup = popup
         popup.submitted.connect(lambda value: self._submitDetail(
             popup, context, row, field_index, value))
         popup.dismissed.connect(lambda: self._detailDismissed(popup))
-        popup.showAt(cell, below=field[3] != "text")
+        popup.showAt(cell)
         if field[3] == "artist":
             self._artist_generation += 1
             task = _ArtistTask(self._artist_generation)

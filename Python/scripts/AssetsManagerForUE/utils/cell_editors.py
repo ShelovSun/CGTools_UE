@@ -1,4 +1,4 @@
-"""Small text and grouped-artist popups for the painted asset list."""
+"""Inline name editing and grouped artist selection for the painted asset list."""
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -43,19 +43,40 @@ class _CellPopup(QtWidgets.QFrame):
         super().keyPressEvent(event)
 
 
-class NameEditor(_CellPopup):
+class NameEditor(QtWidgets.QFrame):
+    submitted = QtCore.Signal(str)
+    dismissed = QtCore.Signal()
+
     def __init__(self, parent, text, width):
+        # Keep keyboard and IME focus in the same native window as the list.
         super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
         self._editing = True
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
         self.line = QtWidgets.QLineEdit("" if text is None else str(text), self)
         self.line.setAccessibleName(u"中文名")
         self.line.installEventFilter(self)
-        self.line.editingFinished.connect(self._commit)
+        self.line.returnPressed.connect(self._commit)
+        QtWidgets.QApplication.instance().focusChanged.connect(self._focusChanged)
         layout.addWidget(self.line)
         self.resize(max(80, width), 28)
         self.line.selectAll()
+
+    def showAt(self, cell):
+        viewport = self.parentWidget()
+        pos = viewport.mapFromGlobal(cell.topLeft())
+        self.move(max(0, min(pos.x(), viewport.width() - self.width())),
+                  max(0, min(pos.y(), viewport.height() - self.height())))
+        self.show()
+        self.raise_()
+        self.line.setFocus(QtCore.Qt.OtherFocusReason)
+
+    @QtCore.Slot(QtWidgets.QWidget, QtWidgets.QWidget)
+    def _focusChanged(self, previous, _current):
+        if previous is self.line:
+            self._commit()
 
     def _commit(self):
         if self._editing:
@@ -65,7 +86,7 @@ class NameEditor(_CellPopup):
 
     def cancel(self):
         self._editing = False
-        super().cancel()
+        self.close()
 
     def eventFilter(self, obj, event):
         if (obj is self.line and event.type() == QtCore.QEvent.KeyPress
@@ -76,6 +97,7 @@ class NameEditor(_CellPopup):
 
     def hideEvent(self, event):
         self._commit()
+        self.dismissed.emit()
         super().hideEvent(event)
 
 

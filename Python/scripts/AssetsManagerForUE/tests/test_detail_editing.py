@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import psycopg2
-from PySide6 import QtCore, QtTest, QtWidgets
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 from test_status_editing import LocalConnection, StatusPage
 from AssetsManagerForUE.sources import status_edit_service as service
 from AssetsManagerForUE.utils.cell_editors import ArtistPicker, NameEditor
@@ -163,7 +163,16 @@ class DetailPopupTests(unittest.TestCase):
         self.assertIsNone(self.page.editor.detail_popup)
         popup = self.name_editor()
         self.assertEqual(popup.line.text(), "角色")
-        popup.line.setText("巴斯特")
+        self.assertIs(popup.line.window(), self.page)
+        self.assertTrue(popup.line.inputMethodQuery(QtCore.Qt.InputMethodQuery.ImEnabled))
+        preedit = QtGui.QInputMethodEvent("basite", [])
+        self.app.sendEvent(popup.line, preedit)
+        self.write.assert_not_called()
+        candidate = QtGui.QInputMethodEvent()
+        candidate.setCommitString("巴斯特")
+        self.app.sendEvent(popup.line, candidate)
+        self.assertEqual(popup.line.text(), "巴斯特")
+        self.write.assert_not_called()
         QtTest.QTest.keyClick(popup.line, QtCore.Qt.Key_Return)
         self.wait_until(lambda: self.write.called and self.page.editor.pending is None)
         self.assertEqual(self.widget.item(0).itemData()[2], "巴斯特")
@@ -190,8 +199,9 @@ class DetailPopupTests(unittest.TestCase):
         self.wait_until(lambda: self.write.called and self.page.editor.pending is None)
         self.write.assert_called_once()
         popup = self.name_editor()
-        QtTest.QTest.keyClick(popup.line, QtCore.Qt.Key_Return)
+        self.widget.setFocus()
         self.app.processEvents()
+        self.assertIsNone(self.page.editor.detail_popup)
         self.write.assert_called_once()
 
     def test_grouped_artist_list_filters_and_group_click_does_not_save(self):
